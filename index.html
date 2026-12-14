@@ -812,7 +812,7 @@
         if (state.completed) { setStatus('下载完成 · ' + state.local_path); return; }
       }
     }
-    function uploadUrl(path) { return activeUploadBase ? activeUploadBase + path : apiUrl(path); }
+    function uploadUrl(path) { return activeUploadBase ? activeUploadBase + path : writerUrl(path); }
     function absoluteApiUrl(path) { return new URL(apiUrl(path), location.href).href; }
     const memoInput = document.getElementById('memoInput');
     const pasteZone = document.getElementById('pasteZone');
@@ -947,11 +947,43 @@
       return '一周前';
     }
 
+    // Only safe reads can switch hosts. Never re-submit an uncertain write.
+    const directSite = 'https://xiaoxin.liangzai666.com:18443/pan-api';
+    let directUntil = 0, fallbackUntil = 0;
+    function directUrl(path) { return directSite + path.slice(4); }
+    function writerUrl(path) {
+      return Date.now() < directUntil && Date.now() >= fallbackUntil ? directUrl(path) : apiUrl(path);
+    }
+    async function readSite(path, init) {
+      if (Date.now() >= fallbackUntil) {
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), path.startsWith('/api/memo-assets/') ? 8500 : 2400);
+        try {
+          const r = await fetch(directUrl(path), {...init, signal:ctl.signal});
+          if (r.status===401 || r.status===403) return r;
+          if (r.ok && r.headers.get('X-Whsync-Node') === 'xiaoxin') {
+            const body = await r.arrayBuffer();
+            directUntil = Date.now()+60000;
+            return new Response(body, {headers:r.headers, status:r.status});
+          }
+          if (r.status<500 && r.status!==404 && r.status!==408 && r.status!==429) {
+            if (!r.ok) return r;
+          }
+        } catch (_) {
+          // Only an idempotent read may be repeated on the gateway.
+        } finally {clearTimeout(timer);}
+        fallbackUntil=Date.now()+15000;
+      }
+      return fetch(apiUrl(path), init);
+    }
     async function request(path, options) {
       if (!path.startsWith('/api/')) throw new Error('接口地址错误');
       const headers = new Headers(options?.headers);
       if (!headers.has('X-Upload-Password')) headers.set('X-Upload-Password', passwordInput.value.trim());
-      const res = await fetch(apiUrl(path), {...options, headers, cache:'no-store', redirect:'error'});
+      const init = {...options, headers, cache:'no-store', redirect:'error'};
+      const read = !options?.method || options.method==='GET';
+      const safe = read && (path==='/api/resources/' || path.startsWith('/api/memos?') || path.startsWith('/api/schedule?') || path.startsWith('/api/memo-assets/'));
+      const res = safe ? await readSite(path, init) : await fetch(writerUrl(path), init);
       if (!res.ok) {
         if (res.status === 401 || res.status === 403) throw new Error('密码不正确');
         let message = '';
@@ -1046,6 +1078,30 @@
               catch (error) { setStatus('直连下载不可用，正在切换服务器通道'); window.location.assign(download.href); }
             });
           }
+          if (item.storage !== 'drive') {
+            download.addEventListener('click', async event => {
+              if (event.ctrlKey || event.metaKey || event.shiftKey || Date.now() < fallbackUntil) return;
+              event.preventDefault();
+              const ctl = new AbortController();
+              const timer = setTimeout(() => ctl.abort(), 6500);
+              try {
+                const r = await fetch(directUrl('/api/raw'+encoded), {
+                  headers:{'X-Upload-Password':passwordInput.value.trim()},
+                  signal:ctl.signal, cache:'no-store', redirect:'error'});
+                clearTimeout(timer);
+                if (r.status===401 || r.status===403) {setStatus('请核对密码', 'err');return;}
+                if (!r.ok || r.headers.get('X-Whsync-Node')!=='xiaoxin') throw new Error('unavailable');
+                const blob = await r.blob();
+                if (blob.size!==item.size) throw new Error('size');
+                const a=document.createElement('a');
+                a.download=item.name; a.href=URL.createObjectURL(blob);
+                a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000);
+              } catch (_) {
+                setStatus('直连未完成，正在切换原下载链接');
+                window.location.assign(download.href);
+              } finally {clearTimeout(timer);}
+            });
+          }
           actions.appendChild(download);
         }
 
@@ -1108,7 +1164,7 @@
       const timer = setTimeout(function() { controller.abort(); }, 30000);
       try {
         const res = await fetch(uploadUrl(path), Object.assign({}, options || {}, {
-          signal: controller.signal,
+          signal: controller.signal, redirect:'error', cache:'no-store',
           headers: { 'Content-Type': 'application/json', 'X-Upload-Password': pass }
         }));
         const data = await res.json();
@@ -1209,7 +1265,7 @@
 
     async function uploadOneFileAttempt(file, pass, onProgress, checkpoint) {
       if (!checkpoint.transport) {
-        const eligible = file.size > driveThresholdBytes;
+        const eligible = false; // paired Drive component remains available for old downloads
         checkpoint.transport = eligible && await detectAccelerator() ? 'native' : 'server';
       }
       activeUploadBase = checkpoint.transport === 'native' ? NATIVE_BASE : '';
@@ -1220,8 +1276,8 @@
           try {
             return await uploadRequest('/api/uploads/' + checkpoint.id, pass);
           } catch (error) {
-            if (error.status !== 404) throw error;
-            checkpoint.id = null;
+            if (error.status === 404) throw new Error('未找到原上传进度，请先核对文件，勿重复提交');
+            throw error;
           }
         }
         return uploadRequest('/api/uploads', pass, { method: 'POST', body: JSON.stringify({
@@ -1230,6 +1286,7 @@
         }) });
       });
       function confirmProgress(snapshot) {
+        if (snapshot?.completed && snapshot.replicated === false) throw new Error('备份尚未确认，请先核对');
         if (!snapshot || snapshot.size !== file.size || snapshot.name !== cleanName(file.name)
             || !/^[a-f0-9]{64}$/.test(snapshot.id) || !Number.isSafeInteger(snapshot.offset)
             || snapshot.offset < 0 || snapshot.offset > file.size) throw new Error('服务器上传进度异常');
@@ -1344,8 +1401,8 @@
         fileInput.value = '';
         activeUploadTask = null;
         uploadPauseBtn.hidden = true;
-        const fallbackCount = task.checkpoints.filter(function(item) { return item.storage === 'server'; }).length;
-        setStatus(fallbackCount ? '上传完成 · ' + fallbackCount + ' 个文件已由服务器兜底保存' : '上传完成 · Google Drive', 'ok');
+        
+        setStatus('上传完成 · 已核对服务器回执', 'ok');
         loadFiles().catch(function() { setStatus('上传完成，文件列表刷新失败', 'err'); });
         uploadHideTimer = setTimeout(function() { uploadProgress.classList.remove('active'); }, 2500);
       } catch (err) {
@@ -1487,7 +1544,7 @@
       const headers = {'X-Upload-Password':pass,'Idempotency-Key':key};
       const verify = async res => {
         const receipt = await res.json();
-        if (!receipt.ok || !receipt.committed || !(receipt.id || receipt.memo?.id))
+        if (!receipt.ok || !receipt.committed || receipt.replicated===false || !(receipt.id || receipt.memo?.id))
           throw new Error('回执待核对，请勿重复提交');
         localStorage.removeItem(slot);
       };
