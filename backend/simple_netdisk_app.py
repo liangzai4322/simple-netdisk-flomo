@@ -38,6 +38,10 @@ MEMO_TEXT_LIMIT = int(os.environ.get("SIMPLE_NETDISK_MEMO_TEXT_LIMIT", "5000"))
 MEMO_IMAGE_LIMIT = int(os.environ.get("SIMPLE_NETDISK_MEMO_IMAGE_LIMIT", "12"))
 META_LOCK = threading.Lock()
 MEMO_LOCK = threading.Lock()
+PRIVATE = ('/api/resources', '/api/memos', '/api/memo-assets', '/api/schedule', '/api/uploads', '/api/memos/receipt')
+def private_path(path):
+    return any(path == p or path.startswith(p + '/') for p in PRIVATE)
+
 SCHEDULE_LOCK = threading.Lock()
 SAFE_MEMO_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 SAFE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -256,17 +260,19 @@ def paginate_memos(items: list, query: dict) -> dict:
     return {"items": page, "has_more": has_more, "next_cursor": next_cursor}
 
 
-def load_memos() -> list:
+def memo_document():
     if not MEMOS_PATH.exists():
-        return []
-    try:
-        with MEMOS_PATH.open("r", encoding="utf-8") as handle:
-            data = json.load(handle)
-    except Exception:
-        return []
-    items = data.get("items", data) if isinstance(data, dict) else data
-    if not isinstance(items, list):
-        return []
+        return {"items": [], "receipts": {}}
+    data = json.loads(MEMOS_PATH.read_text(encoding="utf-8"))
+    if isinstance(data, list):
+        data = {"items": data}
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list) or not isinstance(data.setdefault("receipts", {}), dict):
+        raise ValueError("invalid memo store")
+    return data
+
+
+def load_memos() -> list:
+    items = memo_document()["items"]
     normalized = []
     for item in items:
         if not isinstance(item, dict):
@@ -290,15 +296,26 @@ def load_memos() -> list:
     return normalized
 
 
-def save_memos(items: list) -> None:
+def save_memos(items: list, receipt=None) -> None:
     MEMOS_PATH.parent.mkdir(parents=True, exist_ok=True)
     temp_name = None
     try:
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False, dir=MEMOS_PATH.parent, prefix="memos-", suffix=".tmp") as temp:
             temp_name = temp.name
-            json.dump({"items": items}, temp, ensure_ascii=False, indent=2)
+            data = memo_document()
+            data["items"] = items
+            if receipt:
+                data["receipts"][receipt[0]] = receipt[1]
+            json.dump(data, temp, ensure_ascii=False, indent=2)
             temp.write("\n")
+            temp.flush()
+            os.fsync(temp.fileno())
         os.replace(temp_name, MEMOS_PATH)
+        fd = os.open(MEMOS_PATH.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     finally:
         if temp_name:
             Path(temp_name).unlink(missing_ok=True)
@@ -376,14 +393,14 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "SimpleNetdisk/1.1"
 
     def log_message(self, fmt, *args):
-        print("%s - - [%s] %s" % (self.client_address[0], self.log_date_time_string(), fmt % args), flush=True)
+        pass  # request targets can contain filenames and memo searches
 
     def add_cors_headers(self) -> None:
         origin = self.headers.get('Origin') or '*'
         self.send_header('Access-Control-Allow-Origin', origin)
         self.send_header('Vary', 'Origin')
         self.send_header('Access-Control-Allow-Methods', 'GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type,X-Upload-Password')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type,X-Upload-Password,Idempotency-Key')
         self.send_header('Access-Control-Max-Age', '86400')
 
     def do_OPTIONS(self):
@@ -410,8 +427,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def require_password(self) -> bool:
-        if self.headers.get("X-Upload-Password", "") == PASSWORD:
+        if PASSWORD and hmac.compare_digest(self.headers.get("X-Upload-Password", "").encode(), PASSWORD.encode()):
             return True
+        if self.command == "HEAD":
+            self.send_empty(401)
+            return False
         self.send_json(401, {"message": "password required"})
         return False
 
@@ -427,6 +447,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlsplit(self.path)
+        if private_path(parsed.path) and not self.require_password():
+            return
+        if parsed.path == "/api/memos/receipt":
+            key = self.headers.get("Idempotency-Key", "")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", key):
+                return self.send_json(400, {"message": "invalid key"})
+            with MEMO_LOCK:
+                doc = memo_document()
+                rec = doc["receipts"].get(hashlib.sha256(key.encode()).hexdigest())
+                if not rec:
+                    return self.send_json(404, {"message": "no receipt"})
+                if not any(m["id"] == rec["id"] for m in doc["items"]):
+                    return self.send_json(410, {"message": "memo deleted"})
+            return self.send_json(200, {"ok": True, "id": rec["id"], "committed": True})
         if parsed.path in ("/health", "/healthz"):
             self.send_json(200, {"ok": True, "drive_ready": DRIVE.ready(), "drive_threshold_bytes": THRESHOLD,
                                  "storage_priority": ["drive", "server"], "server_fallback": True})
@@ -459,6 +493,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         parsed = urlsplit(self.path)
+        if private_path(parsed.path) and not self.require_password():
+            return
         if parsed.path.startswith("/api/memo-assets/"):
             try:
                 target = safe_memo_asset_path(parsed.path[len("/api/memo-assets/"):])
@@ -471,6 +507,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.add_cors_headers()
             self.send_header("Content-Length", str(target.stat().st_size))
+            self.send_header("Cache-Control", "private, no-store")
             self.end_headers()
             return
         if parsed.path.startswith("/api/raw/") or parsed.path.startswith("/api/preview/"):
@@ -822,6 +859,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.add_cors_headers()
         self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "private, no-store")
         self.send_header("Content-Length", str(target.stat().st_size))
         self.send_header("Content-Disposition", "inline; filename*=UTF-8''" + quote(target.name))
         self.end_headers()
@@ -833,6 +871,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
 
     def create_memo(self) -> None:
+        key = self.headers.get("Idempotency-Key", "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", key):
+            return self.send_json(428, {"message": "请刷新客户端以启用写入回执"})
+        key_digest = hashlib.sha256(key.encode()).hexdigest()
         content_type = self.headers.get("Content-Type", "")
         memo_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:8]
         memo_dir = MEMO_ASSET_DIR / memo_id
@@ -887,11 +929,27 @@ class Handler(BaseHTTPRequestHandler):
             return
         created = now_iso()
         memo = {"id": memo_id, "text": text, "images": images, "created": created, "updated": created, "pinned": False}
+        def image_digest(p):
+            h = hashlib.sha256()
+            with (memo_dir / unquote(p["url"].rsplit("/", 1)[1])).open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    h.update(block)
+            return p["name"], p["type"], h.hexdigest()
+        content = [text, [image_digest(p) for p in images]]
+        digest = hashlib.sha256(json_bytes(content)).hexdigest()
         with MEMO_LOCK:
-            items = load_memos()
-            items.insert(0, memo)
-            save_memos(items)
-        self.send_json(200, {"ok": True, "memo": memo})
+            doc = memo_document()
+            prior = doc["receipts"].get(key_digest)
+            if prior:
+                shutil.rmtree(memo_dir, ignore_errors=True)
+                if prior["digest"] != digest:
+                    return self.send_json(409, {"message": "idempotency conflict"})
+                memo = next((m for m in doc["items"] if m["id"] == prior["id"]), None)
+                if memo is None:
+                    return self.send_json(410, {"message": "memo deleted"})
+            else:
+                save_memos([memo] + doc["items"], (key_digest, {"id": memo_id, "digest": digest}))
+        self.send_json(200, {"ok": True, "memo": memo, "replayed": bool(prior), "committed": True})
 
     def update_memo(self, raw: str) -> None:
         memo_id = unquote(raw).strip("/")

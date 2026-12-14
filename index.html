@@ -594,6 +594,20 @@
     </div>
     <div id="status">正在加载</div>
   </header>
+  <aside id="upgradeNote" aria-label="旧页草稿提示" style="display:flex;gap:12px;align-items:center;justify-content:space-between;padding:10px 5%;background:#eff6ff;color:#214368;font-size:14px;line-height:1.55">
+    <span>旧页有草稿？请先保留旧标签和原图，另开新版核对并转移后再关闭。已提交但未确认的内容，请先核对记录，避免重复发送。</span>
+    <button type="button" style="flex-shrink:0" id="dismissUpgrade">知道了</button>
+  </aside>
+  <script>
+    (() => {
+      const note = document.getElementById('upgradeNote');
+      try { if (localStorage.getItem('whsync-auth-notice-1')) note.remove(); } catch (_) {}
+      note.querySelector('button').onclick = () => {
+        note.remove();
+        try { localStorage.setItem('whsync-auth-notice-1','1'); } catch (_) {}
+      };
+    })();
+  </script>
   <main>
     <div id="workspace" class="workspace" data-mobile-view="files">
       <section id="files" class="file-column">
@@ -728,6 +742,14 @@
       } catch (err) {}
     }
 
+    if (!window.isSecureContext) {
+      document.body.textContent = '请在 HTTPS 安全页面打开无痕同步。';
+      const safe = document.createElement('a');
+      safe.href = 'https://liangzai666.com/pan/';
+      safe.textContent = '打开安全页面';
+      document.body.appendChild(safe);
+      throw new Error('HTTPS required');
+    }
     restoreSavedPassword();
     passwordInput.addEventListener('change', rememberPassword);
     passwordInput.addEventListener('blur', rememberPassword);
@@ -926,7 +948,10 @@
     }
 
     async function request(path, options) {
-      const res = await fetch(apiUrl(path), options || {});
+      if (!path.startsWith('/api/')) throw new Error('接口地址错误');
+      const headers = new Headers(options?.headers);
+      if (!headers.has('X-Upload-Password')) headers.set('X-Upload-Password', passwordInput.value.trim());
+      const res = await fetch(apiUrl(path), {...options, headers, cache:'no-store', redirect:'error'});
       if (!res.ok) {
         if (res.status === 401 || res.status === 403) throw new Error('密码不正确');
         let message = '';
@@ -935,7 +960,7 @@
           message = data && data.message ? String(data.message) : '';
         } catch (err) {}
         if (message === 'pin limit reached') message = '最多只能置顶2条 Flomo';
-        throw new Error(message || ('请求失败：' + res.status));
+        throw Object.assign(new Error(message || ('请求失败：' + res.status)), {status:res.status});
       }
       return res;
     }
@@ -1452,7 +1477,36 @@
       }
     }
 
+    // Persist only a content digest and a random receipt key. Check an uncertain POST before retry.
+    async function confirmMemo(form, text, images, pass) {
+      const parts = await Promise.all(images.map(async f => [f.name, f.type, await sha256Hex(f)]));
+      const digest = await sha256Hex(new Blob([JSON.stringify([text, parts])]));
+      const slot = 'wuhen-pending-' + digest;
+      const prior = localStorage.getItem(slot);
+      const key = prior || crypto.randomUUID();
+      const headers = {'X-Upload-Password':pass,'Idempotency-Key':key};
+      const verify = async res => {
+        const receipt = await res.json();
+        if (!receipt.ok || !receipt.committed || !(receipt.id || receipt.memo?.id))
+          throw new Error('回执待核对，请勿重复提交');
+        localStorage.removeItem(slot);
+      };
+      const check = async () => verify(await request('/api/memos/receipt', {headers}));
+      if (prior) {
+        try { return await check(); }
+        catch (e) { if (e.status !== 404) throw e; }
+      }
+      localStorage.setItem(slot,key);
+      try {
+        await verify(await request('/api/memos',{method:'POST', headers, body:form}));
+      } catch(e) {
+        if (e.status || e.name !== 'TypeError') throw e;
+        try { await check(); }
+        catch (_) { throw new Error('未确认同步，请保留内容，重试时会先核对回执'); }
+      }
+    }
     async function publishMemo() {
+      if (publishMemoBtn.disabled) return;
       const pass = passwordInput.value.trim();
       const text = memoInput.value.trim();
       if (!pass) {
@@ -1469,15 +1523,19 @@
       publishMemoBtn.disabled = true;
       try {
         const form = new FormData();
-        form.append('text', memoInput.value);
-        pendingImages.forEach(function(file) {
-          form.append('images', file, file.name || ('paste-' + Date.now() + '.png'));
+        const submittedText = memoInput.value;
+        const submittedImages = pendingImages.slice();
+        form.append('text', submittedText);
+        submittedImages.forEach(function(file, index) {
+          form.append('images', file, file.name || ('paste-' + index + '.png'));
         });
-        await request('/api/memos', {
-          method: 'POST',
-          headers: { 'X-Upload-Password': pass },
-          body: form
-        });
+        await confirmMemo(form, submittedText, submittedImages, pass);
+        if (submittedText !== memoInput.value || pendingImages.length !== submittedImages.length ||
+            submittedImages.some((f,i)=>f!==pendingImages[i])) {
+          setStatus('上一条已同步，新草稿已保留','ok');
+          await loadMemos();
+          return;
+        }
         memoInput.value = '';
         pendingImages = [];
         renderPendingImages();
@@ -1528,7 +1586,10 @@
 
     function renderMemos(appendItems) {
       const list = appendItems || memos;
-      if (!appendItems) memoFeed.innerHTML = '';
+      if (!appendItems) {
+        memoFeed.querySelectorAll('img[src^="blob:"]').forEach(img=>URL.revokeObjectURL(img.src));
+        memoFeed.innerHTML = '';
+      }
       if (memos.length === 0) {
         const empty = document.createElement('div');
         empty.className = 'empty card';
@@ -1614,13 +1675,26 @@
           images.className = 'memo-images';
           for (const image of memo.images) {
             const link = document.createElement('a');
-            link.href = apiUrl(image.url);
+            if (!String(image.url).startsWith('/api/memo-assets/')) continue;
             link.target = '_blank';
             link.rel = 'noreferrer';
             const img = document.createElement('img');
             img.loading = 'lazy';
             img.decoding = 'async';
-            img.src = apiUrl(image.url);
+            const load = async () => {
+              try {
+                const blob = await (await request(image.url)).blob();
+                if (!img.isConnected || !blob.type.startsWith('image/')) return;
+                img.src = URL.createObjectURL(blob);
+                if (/^image\/(png|gif|jpeg|webp|avif)$/.test(blob.type)) link.href = img.src;
+              } catch (_) { img.alt = '图片加载失败'; }
+            };
+            if (window.IntersectionObserver) {
+              const observer = new IntersectionObserver(entries => {
+                if (entries.some(e=>e.isIntersecting)) { observer.disconnect(); load(); }
+              });
+              observer.observe(img);
+            } else load();
             img.alt = image.name || '';
             link.appendChild(img);
             images.appendChild(link);
@@ -2110,11 +2184,8 @@
 
     detectAccelerator();
     uploadBtn.addEventListener('click', uploadFiles);
-    refreshBtn.addEventListener('click', async function() {
-      setStatus('正在刷新');
-      await Promise.all([loadFiles(), loadMemos()]);
-      setStatus('已更新', 'ok');
-    });
+    refreshBtn.addEventListener('click', refreshPrivate);
+    passwordInput.addEventListener('keydown', e=>{if(e.key==='Enter'){rememberPassword();refreshPrivate()}});
     publishMemoBtn.addEventListener('click', publishMemo);
     clearMemoBtn.addEventListener('click', clearMemoDraft);
     memoLoadMore.addEventListener('click', function() {
@@ -2203,17 +2274,27 @@
       }
     });
 
-    (async function init() {
+    async function refreshPrivate() {
+      if (!passwordInput.value.trim()) {
+        setMobileView('files', false);
+        setStatus('请输入密码后刷新', 'err');
+        passwordInput.focus();
+        return;
+      }
       try {
+        refreshBtn.disabled = true;
         setStatus('正在加载');
-        scheduleDate.value = currentWorkDateKey();
+        if (!scheduleDate.value) scheduleDate.value = currentWorkDateKey();
         await Promise.all([loadFiles(), loadMemos(), loadScheduleDay()]);
-        if (location.hash === '#schedule') setAppView('schedule');
+        if(location.hash==='#schedule') setAppView('schedule');
+        if(location.hash==='#flomo' && mobileMedia.matches) setMobileView('flomo',false);
         setStatus('已更新', 'ok');
       } catch (err) {
-        setStatus(err.message || '加载失败', 'err');
-      }
-    })();
+        if (err.message === '密码不正确') { setAppView('sync'); setMobileView('files',false); passwordInput.focus(); }
+        setStatus(err.message || '加载失败','err');
+      } finally {refreshBtn.disabled = false}
+    }
+    refreshPrivate();
   </script>
 </body>
 </html>
