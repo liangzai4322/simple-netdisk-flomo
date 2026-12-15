@@ -954,6 +954,36 @@
     function writerUrl(path) {
       return Date.now() < directUntil && Date.now() >= fallbackUntil ? directUrl(path) : apiUrl(path);
     }
+// One delayed alternate for idempotent list GETs only. Validate the complete body.
+async function backupList(urls,headers,check,limit,parent) {
+  if(!Promise.any)return fetch(urls[0],{method:'GET',headers,signal:parent,cache:'no-store',redirect:'error',credentials:'omit'});
+  const control=new AbortController();
+  const cancel=()=>control.abort();
+  if(parent?.aborted)throw new DOMException('Cancelled','AbortError');
+  parent?.addEventListener('abort',cancel,{once:true});
+  let wake;
+  const delay=new Promise(resolve=>{wake=resolve});
+  const start=setTimeout(wake,1250);
+  const expiry=setTimeout(cancel,limit);
+  async function read(url,second){
+    if(second)await delay;
+    if(control.signal.aborted)throw new DOMException('Cancelled','AbortError');
+    try{
+      const r=await fetch(url,{method:'GET',headers,credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',cache:'no-store',signal:control.signal});
+      if(r.status>=400 && r.status<500 && r.status!==408){
+        if(r.status===401 || r.status===403 || r.status===429)return new Response(null,{status:r.status,headers:r.headers});
+        const data=await r.text();
+        return new Response(data,{status:r.status,headers:r.headers});
+      }
+      if(!r.ok)throw Error('read failed');
+      const body=await r.arrayBuffer();
+      if(!check(r,JSON.parse(new TextDecoder().decode(body))))throw Error('incomplete result');
+      return new Response(body,{status:r.status,headers:r.headers});
+    }catch(e){wake();throw e}
+  }
+  try{return await Promise.any([read(urls[0],false),read(urls[1],true)])}
+  finally{cancel();wake();clearTimeout(start);clearTimeout(expiry);parent?.removeEventListener('abort',cancel)}
+}
     async function readSite(path, init) {
       if (Date.now() >= fallbackUntil) {
         const ctl = new AbortController();
@@ -974,7 +1004,18 @@
         } finally {clearTimeout(timer);}
         fallbackUntil=Date.now()+15000;
       }
-      return fetch(apiUrl(path), init);
+      const target=apiUrl(path);
+      if (location.origin==='https://liangzai4322.github.io' &&
+          target.startsWith('https://liangzai666.com/pan-api/') &&
+          (!init.method || init.method==='GET') && !init.body &&
+          (path==='/api/resources/' || path.startsWith('/api/memos?') || path.startsWith('/api/schedule?'))) {
+        const alternate='https://www.liangzai666.com/pan-api'+path.slice(4);
+        return backupList([target,alternate],init.headers,(r,data)=>
+          ['xiaoxin','tokyo'].includes(r.headers.get('X-Whsync-Node')) &&
+          (path.startsWith('/api/schedule?') ? !!data?.date :
+            Array.isArray(data?.items)),9000,init.signal);
+      }
+      return fetch(target,init);
     }
     async function request(path, options) {
       if (!path.startsWith('/api/')) throw new Error('接口地址错误');
