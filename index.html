@@ -956,14 +956,14 @@
     }
 // One delayed alternate for idempotent list GETs only. Validate the complete body.
 async function backupList(urls,headers,check,limit,parent) {
-  if(!Promise.any)return fetch(urls[0],{method:'GET',headers,signal:parent,cache:'no-store',redirect:'error',credentials:'omit'});
+
   const control=new AbortController();
   const cancel=()=>control.abort();
   if(parent?.aborted)throw new DOMException('Cancelled','AbortError');
   parent?.addEventListener('abort',cancel,{once:true});
   let wake;
   const delay=new Promise(resolve=>{wake=resolve});
-  const start=setTimeout(wake,1250);
+  const start=setTimeout(wake,2150);
   const expiry=setTimeout(cancel,limit);
   async function read(url,second){
     if(second)await delay;
@@ -981,7 +981,7 @@ async function backupList(urls,headers,check,limit,parent) {
       return new Response(body,{status:r.status,headers:r.headers});
     }catch(e){wake();throw e}
   }
-  try{return await Promise.any([read(urls[0],false),read(urls[1],true)])}
+  try{if(!Promise.any)return await read(urls[0],false);return await Promise.any([read(urls[0],false),read(urls[1],true)])}
   finally{cancel();wake();clearTimeout(start);clearTimeout(expiry);parent?.removeEventListener('abort',cancel)}
 }
     async function readSite(path, init) {
@@ -1009,8 +1009,8 @@ async function backupList(urls,headers,check,limit,parent) {
           target.startsWith('https://liangzai666.com/pan-api/') &&
           (!init.method || init.method==='GET') && !init.body &&
           (path==='/api/resources/' || path.startsWith('/api/memos?') || path.startsWith('/api/schedule?'))) {
-        const alternate='https://www.liangzai666.com/pan-api'+path.slice(4);
-        return backupList([target,alternate],init.headers,(r,data)=>
+        const alternate='https://standby.liangzai666.com/pan-api'+path.slice(4);
+        return backupList([alternate,target],init.headers,(r,data)=>
           ['xiaoxin','tokyo'].includes(r.headers.get('X-Whsync-Node')) &&
           (path.startsWith('/api/schedule?') ? !!data?.date :
             Array.isArray(data?.items)),9000,init.signal);
